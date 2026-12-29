@@ -1,5 +1,6 @@
 """Unit tests for curve providers."""
 
+import csv
 import tempfile
 from datetime import date, timedelta
 from decimal import Decimal
@@ -232,73 +233,33 @@ class TestStaticCSVCurveProvider:
         assert curve is None
 
     @pytest.mark.parametrize(
-        "invalid_row, expected_error",
+        "csv_content, expected_line, expected_problem",
         [
             (
-                "2024-01-15,EUR,2,INVALID,2026-01-15",
-                "ConversionSyntax",
+                "date,currency,term,rate,maturity_date\n"
+                "2024-01-15,EUR,1,0.035,2025-01-15\n"
+                "2024-01-15,EUR,2,abc,2026-01-15\n",
+                3,
+                "rate 'abc' is not a number",
             ),
             (
-                "2024-01-15,EUR,2,0.038,INVALID",
-                "Invalid isoformat string",
+                "date,currency,term,rate,maturity_date\n2024-01-15,EUR,1,0.035,2024-13-01\n",
+                2,
+                "month must be in 1..12",
             ),
             (
-                "INVALID,EUR,2,0.038,2026-01-15",
-                "Invalid isoformat string",
-            ),
-            (
-                "2024-01-15,EUR,2,0.038",
+                "date,currency,term,rate\n2024-01-15,EUR,1,0.035\n",
+                2,
                 "Missing required value: maturity_date",
             ),
         ],
-        ids=[
-            "invalid-rate",
-            "invalid-maturity-date",
-            "invalid-observation-date",
-            "missing-maturity-date",
-        ],
+        ids=["invalid-rate", "invalid-date", "missing-maturity-date"],
     )
     @pytest.mark.asyncio
-    async def test_invalid_row_preserves_valid_rows(self, invalid_row, expected_error, caplog):
-        """Test handling of a error row in the middle"""
-        csv_content = f"""date,currency,term,rate,maturity_date
-2024-01-15,EUR,1,0.035,2025-01-15
-{invalid_row}
-2024-01-15,EUR,5,0.042,2029-01-15
-2024-01-15,USD,1,0.045,2025-01-15"""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
-            f.write(csv_content)
-            csv_path = Path(f.name)
-
-        try:
-            provider = StaticCSVCurveProvider(csv_path)
-            curve = await provider.get_curve(date(2024, 1, 15), "EUR")
-            assert curve is not None
-            assert curve.currency == "EUR"
-            assert curve.date == date(2024, 1, 15)
-            assert len(curve.points) == 2
-            rates_by_term = {p.term: p.rate for p in curve.points}
-            assert rates_by_term[Decimal("1")] == Decimal("0.035")
-            assert rates_by_term[Decimal("5")] == Decimal("0.042")
-            assert Decimal("2") not in rates_by_term
-            usd_curve = await provider.get_curve(date(2024, 1, 15), "USD")
-            assert usd_curve is not None
-            assert usd_curve.currency == "USD"
-            assert len(usd_curve.points) == 1
-            assert usd_curve.points[0].rate == Decimal("0.045")
-            assert str(csv_path) in caplog.text
-            assert "line 3" in caplog.text
-            assert expected_error in caplog.text
-        finally:
-            csv_path.unlink()
-
-    @pytest.mark.asyncio
-    async def test_missing_maturity_date_column(self, caplog):
-        """Test handling of a missing required CSV column."""
-        csv_content = """date,currency,term,rate
-2024-01-15,EUR,1,0.035
-2024-01-15,EUR,2,0.038"""
-
+    async def test_invalid_csv_raises_value_error(
+        self, csv_content, expected_line, expected_problem
+    ):
+        """Test that malformed CSV rows raise an error with file and line details."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
             f.write(csv_content)
             csv_path = Path(f.name)
@@ -306,28 +267,30 @@ class TestStaticCSVCurveProvider:
         try:
             provider = StaticCSVCurveProvider(csv_path)
 
-            curve = await provider.get_curve(date(2024, 1, 15), "EUR")
+            with pytest.raises(ValueError, match=rf"line {expected_line}\b") as exc_info:
+                await provider.get_curve(date(2024, 1, 15), "EUR")
 
-            assert curve is None
-
-            assert str(csv_path) in caplog.text
-            assert "line 2" in caplog.text
-            assert "line 3" in caplog.text
-            assert "Missing required value: maturity_date" in caplog.text
-
+            assert csv_path.name in str(exc_info.value)
+            assert expected_problem in str(exc_info.value)
         finally:
             csv_path.unlink()
 
     @pytest.mark.asyncio
-    async def test_csv_file_read_error(self, tmp_path, caplog):
-        """Test graceful handling of CSV file-reading errors."""
-        provider = StaticCSVCurveProvider(tmp_path)
+    async def test_csv_parser_error(self, tmp_path):
+        """Test that CSV parser errors include file and line details."""
+        csv_path = tmp_path / "curves.csv"
+        oversized_field = "x" * (csv.field_size_limit() + 1)
 
-        curve = await provider.get_curve(date(2024, 1, 15), "EUR")
+        csv_path.write_text(
+            "date,currency,term,rate,maturity_date\n"
+            "2024-01-15,EUR,1,0.035,2025-01-15\n"
+            f"2024-01-15,EUR,2,{oversized_field},2026-01-15\n"
+        )
 
-        assert curve is None
-        assert str(tmp_path) in caplog.text
-        assert "Error reading CSV file" in caplog.text
+        provider = StaticCSVCurveProvider(csv_path)
+
+        with pytest.raises(ValueError, match=r"curves\.csv line 3: field larger than field limit"):
+            await provider.get_curve(date(2024, 1, 15), "EUR")
 
 
 class TestECBCurveProvider:

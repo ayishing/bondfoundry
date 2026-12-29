@@ -319,12 +319,14 @@ class StaticCSVCurveProvider(BaseCurveProvider):
             return
 
         points_by_curve: dict[str, dict[str, list[CurvePoint]]] = {}
+
         try:
             with open(self.csv_path) as f:
                 reader = csv.DictReader(f)
                 required_fields = ("currency", "date", "rate", "term", "maturity_date")
-                for row in reader:
-                    try:
+
+                try:
+                    for row in reader:
                         for field in required_fields:
                             if row.get(field) in (None, ""):
                                 raise ValueError(f"Missing required value: {field}")
@@ -333,24 +335,31 @@ class StaticCSVCurveProvider(BaseCurveProvider):
                         date_str = row["date"]
                         date.fromisoformat(date_str)
 
+                        try:
+                            rate = Decimal(row["rate"])
+                        except InvalidOperation as e:
+                            raise ValueError(f"rate {row['rate']!r} is not a number") from e
+
                         point = CurvePoint(
                             term=Decimal(row["term"]),
-                            rate=Decimal(row["rate"]),
+                            rate=rate,
                             maturity_date=date.fromisoformat(row["maturity_date"]),
                         )
 
                         if currency not in points_by_curve:
                             points_by_curve[currency] = {}
+
                         if date_str not in points_by_curve[currency]:
                             points_by_curve[currency][date_str] = []
 
                         points_by_curve[currency][date_str].append(point)
 
-                    except (KeyError, InvalidOperation, ValueError) as e:
-                        logger.error(
-                            f"Error loading CSV curves from {self.csv_path} at line {reader.line_num}: {e}"
-                        )
-                        continue
+                except csv.Error as e:
+                    raise ValueError(
+                        f"{self.csv_path.name} line {reader.reader.line_num}: {e}"
+                    ) from e
+                except (KeyError, InvalidOperation, ValueError) as e:
+                    raise ValueError(f"{self.csv_path.name} line {reader.line_num}: {e}") from e
 
             for currency, dates in points_by_curve.items():
                 self._curves[currency] = {}
@@ -367,7 +376,7 @@ class StaticCSVCurveProvider(BaseCurveProvider):
             )
 
         except OSError as e:
-            logger.error(f"Error reading CSV file {self.csv_path} : {e}")
+            logger.error(f"Error reading CSV file {self.csv_path}: {e}")
 
         self._loaded = True
 
